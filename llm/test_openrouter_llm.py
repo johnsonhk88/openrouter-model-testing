@@ -9,6 +9,7 @@ inspect the public and account text-model catalogs without calling a model.
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from pathlib import Path
 from typing import Any
@@ -21,6 +22,7 @@ from openrouter_common import (
     BASE_URL,
     DEFAULT_CHAT_MODEL,
     LLM_PROMPT,
+    REPO_ROOT,
     chat_models,
     die,
     error_payload,
@@ -31,6 +33,7 @@ from openrouter_common import (
     print_llm_result,
     request_json,
     resolve_api_key,
+    utc_now,
     verify_llm_key,
 )
 
@@ -124,6 +127,7 @@ def print_model_catalog(
     requested: list[str],
     search: str | None,
     limit: int | None,
+    include_account_table: bool = True,
 ) -> None:
     public_by_id = {model["id"]: model for model in public_models}
     account_by_id = {model["id"]: model for model in account_models}
@@ -144,6 +148,8 @@ def print_model_catalog(
             f"completion {price_per_million(pricing.get('completion'))}/M"
         )
     print("  (listed = visible to this key, account_filtered = hidden, not_listed = absent)")
+    if not include_account_table:
+        return
 
     filtered = account_models
     if search:
@@ -185,6 +191,181 @@ def print_model_catalog(
         print(f"... {len(filtered) - len(shown)} more (raise --limit or use --search)")
 
 
+def supported_llm_model(model: dict[str, Any], *, supported_by_key: bool) -> dict[str, Any]:
+    pricing = model.get("pricing") if isinstance(model.get("pricing"), dict) else {}
+    context = model.get("context_length")
+    return {
+        "id": model["id"],
+        "name": model.get("name"),
+        "supported_by_key": supported_by_key,
+        "context_length": context if isinstance(context, int) and context > 0 else None,
+        "prompt_per_million": price_per_million(pricing.get("prompt")),
+        "completion_per_million": price_per_million(pricing.get("completion")),
+        "pricing": {
+            "prompt": pricing.get("prompt"),
+            "completion": pricing.get("completion"),
+        },
+    }
+
+
+def _llm_models(
+    public_models: list[dict[str, Any]],
+    account_models: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    account_ids = {model["id"] for model in account_models}
+    public_ids = {model["id"] for model in public_models}
+    models = [
+        supported_llm_model(model, supported_by_key=model["id"] in account_ids)
+        for model in public_models
+    ]
+    models.extend(
+        supported_llm_model(model, supported_by_key=True)
+        for model in account_models
+        if model["id"] not in public_ids
+    )
+    models.sort(key=lambda row: row["id"].lower())
+    return models
+
+
+def _filter_supported_llm_models(
+    models: list[dict[str, Any]],
+    *,
+    search: str | None,
+    limit: int | None,
+) -> list[dict[str, Any]]:
+    visible = [row for row in models if row["supported_by_key"]]
+    if search:
+        needle = search.lower()
+        visible = [
+            row
+            for row in visible
+            if needle in row["id"].lower() or needle in str(row.get("name") or "").lower()
+        ]
+    if limit is not None:
+        return visible[:limit]
+    return visible
+
+
+def _supported_llm_markdown(report: dict[str, Any]) -> str:
+    lines = [
+        "# OpenRouter text models",
+        "",
+        f"Fetched: {report['fetched_at']}",
+        f"Public models: {report['public_count']}",
+        f"Supported by this key: {report['account_supported_count']}",
+        "",
+        "| Supported by key | Model | Name | Context | Prompt / M | Completion / M |",
+        "| --- | --- | --- | ---: | ---: | ---: |",
+    ]
+    for row in report["models"]:
+        context = row["context_length"]
+        context_text_value = f"{context:,}" if isinstance(context, int) else "-"
+        lines.append(
+            f"| {'yes' if row['supported_by_key'] else 'no'} | "
+            f"`{row['id']}` | {row.get('name') or ''} | {context_text_value} | "
+            f"{row['prompt_per_million']} | {row['completion_per_million']} |"
+        )
+    lines.append("")
+    if report["public_count"] and not report["account_supported_count"]:
+        lines.extend(
+            [
+                "This key cannot call any text model. Check privacy and provider settings.",
+                "",
+            ]
+        )
+    return "\n".join(lines)
+
+
+def _print_supported_llm_models(
+    report: dict[str, Any],
+    shown: list[dict[str, Any]],
+    *,
+    search: str | None,
+    limit: int | None,
+) -> None:
+    print(
+        f"Supported by this key: {report['account_supported_count']} of {report['public_count']}"
+    )
+    if search:
+        matched = sum(
+            1
+            for row in report["models"]
+            if row["supported_by_key"]
+            and (
+                search.lower() in row["id"].lower()
+                or search.lower() in str(row.get("name") or "").lower()
+            )
+        )
+        print(f"Matching {search!r}: {matched}")
+    if not report["account_supported_count"]:
+        print("No text models are visible to this key.")
+        return
+    if not shown:
+        print("No models to show.")
+        return
+    header = f"{'model':<58} {'context':>10} {'prompt/M':>10} {'completion/M':>13}  name"
+    print(header)
+    print("-" * len(header))
+    for row in shown:
+        context = row["context_length"]
+        context_value = f"{context:,}" if isinstance(context, int) else "-"
+        print(
+            f"{short(row['id'], 58):<58} {context_value:>10} "
+            f"{row['prompt_per_million']:>10} {row['completion_per_million']:>13}  "
+            f"{short(row.get('name'), 48)}"
+        )
+    hidden = report["account_supported_count"] - len(shown)
+    if search:
+        matched = sum(
+            1
+            for row in report["models"]
+            if row["supported_by_key"]
+            and (
+                search.lower() in row["id"].lower()
+                or search.lower() in str(row.get("name") or "").lower()
+            )
+        )
+        hidden = matched - len(shown)
+    if limit is not None and hidden > 0:
+        print(f"... {hidden} more (raise --limit or use --search)")
+
+
+def output_supported_llm_models(
+    public_models: list[dict[str, Any]],
+    account_models: list[dict[str, Any]],
+    output_dir: Path,
+    *,
+    key: dict[str, Any] | None = None,
+    search: str | None = None,
+    limit: int | None = None,
+) -> dict[str, Any]:
+    """Write every text model and whether this key can call it.
+
+    Catalog calls are free. ``supported_by_key`` is true only for models returned
+    by the authenticated ``GET /api/v1/models?output_modalities=text`` request.
+    ``search`` and ``limit`` filter the console table only.
+    """
+    models = _llm_models(public_models, account_models)
+    report = {
+        "fetched_at": utc_now().isoformat(),
+        "source": "GET /api/v1/models?output_modalities=text",
+        "key_label": None if key is None else key.get("label"),
+        "public_count": len(public_models),
+        "account_supported_count": sum(1 for row in models if row["supported_by_key"]),
+        "models": models,
+    }
+    output_dir.mkdir(parents=True, exist_ok=True)
+    json_path = output_dir / "llm-models.json"
+    markdown_path = output_dir / "llm-models.md"
+    json_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    markdown_path.write_text(_supported_llm_markdown(report), encoding="utf-8")
+    shown = _filter_supported_llm_models(models, search=search, limit=limit)
+    _print_supported_llm_models(report, shown, search=search, limit=limit)
+    print(f"LLM models JSON: {json_path}")
+    print(f"LLM models Markdown: {markdown_path}")
+    return report
+
+
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
@@ -219,6 +400,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         default=None,
         help="With --list-only, show at most this many account models.",
     )
+    parser.add_argument(
+        "--output-dir",
+        default=None,
+        help="Directory for llm-models.json and llm-models.md (default: output/llm).",
+    )
     parser.add_argument("--timeout", type=float, default=60, help="Read timeout in seconds.")
     parser.add_argument("--max-tokens", type=int, default=32, help="Completion token cap.")
     args = parser.parse_args(argv)
@@ -250,6 +436,19 @@ def main(argv: list[str] | None = None) -> int:
             public_models,
             account_models,
             requested=requested,
+            search=args.search,
+            limit=args.limit,
+            include_account_table=False,
+        )
+        run_id = utc_now().strftime("%Y%m%dT%H%M%SZ")
+        output_root = (
+            Path(args.output_dir).expanduser() if args.output_dir else REPO_ROOT / "output" / "llm"
+        )
+        output_supported_llm_models(
+            public_models,
+            account_models,
+            output_root / run_id,
+            key=key,
             search=args.search,
             limit=args.limit,
         )

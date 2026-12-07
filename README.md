@@ -60,8 +60,8 @@ python llm/test_openrouter_llm.py --model openai/gpt-4.1-nano --no-fallback
 Default model is `openai/gpt-4.1-nano`, with fallbacks
 `google/gemma-3-4b-it` and `meta-llama/llama-3.1-8b-instruct`. The prompt is
 `Reply with exactly the word pong and nothing else.` and `max_tokens` is 32, so
-the call costs a fraction of a cent. This is console-only; it does not write a
-report.
+the call costs a fraction of a cent. The chat check is console-only. Catalog
+mode writes a report.
 
 Catalog mode spends nothing:
 
@@ -76,8 +76,10 @@ python llm/test_openrouter_llm.py --list-only --search gemma --limit 20
 The public catalog is fetched anonymously. The account catalog is fetched with
 the key and filtered by its routing policy, so it is usually smaller. The
 requested model and fallbacks are printed first with a status of `listed`,
-`account_filtered`, or `not_listed`. `--search` filters account models by ID or
-name; `--limit` caps the table.
+`account_filtered`, or `not_listed`. `--search` filters the console table by ID
+or name; `--limit` caps that table. The files always contain every public text
+model. `supported_by_key` is true only when this key's catalog includes that
+model.
 
 The image and video probes run the same chat check before generating unless you
 pass `--skip-llm-check`.
@@ -85,7 +87,7 @@ pass `--skip-llm-check`.
 ## Image probe
 
 ```bash
-# catalog match only, no spend
+# catalog match only, no spend; also writes image-models.json and image-models.md
 python image/test_openrouter_images.py --list-only
 
 # generate; a short chat call verifies the key first
@@ -134,7 +136,7 @@ Useful options:
 - `--poll-interval` — seconds between polls (default 10)
 - `--max-wait` — maximum seconds to wait for one job (default 900)
 - `--max-cost` — stop before submitting the next job once reported cost reaches this many USD
-- `--list-only` — print durations, resolutions, and pricing SKUs; no job is submitted
+- `--list-only` — print durations, resolutions, and pricing SKUs; no job is submitted. Also writes every public video model to `video-models.json` and `video-models.md`. `supported_by_key` is true only when this key's catalog includes that model.
 - `--skip-llm-check` — skip the pre-flight chat call
 - `--output-dir` — defaults to `output/video`
 
@@ -159,11 +161,20 @@ every requested model as `account_filtered` and spends nothing.
 
 ## Output
 
+LLM catalog runs:
+
+```text
+output/llm/<timestamp>/llm-models.json
+output/llm/<timestamp>/llm-models.md
+```
+
 Image runs:
 
 ```text
 output/image/<timestamp>/<model-id>.<ext>
 output/image/<timestamp>/report.json
+output/image/<timestamp>/image-models.json   # --list-only
+output/image/<timestamp>/image-models.md     # --list-only
 ```
 
 Video runs:
@@ -171,6 +182,8 @@ Video runs:
 ```text
 output/video/<timestamp>/<model-id>.<ext>
 output/video/<timestamp>/report.json
+output/video/<timestamp>/video-models.json   # --list-only
+output/video/<timestamp>/video-models.md     # --list-only
 ```
 
 `--output-dir` overrides the base directory. Existing runs are never deleted.

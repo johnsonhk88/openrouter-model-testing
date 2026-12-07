@@ -704,6 +704,150 @@ def write_report(path: Path, report: dict[str, Any]) -> None:
     path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 
 
+def input_modalities(model: dict[str, Any]) -> list[str]:
+    inputs = model.get("input_modalities")
+    if not isinstance(inputs, list):
+        return []
+    return [
+        item["type"]
+        for item in inputs
+        if isinstance(item, dict) and isinstance(item.get("type"), str)
+    ]
+
+
+def supported_video_model(model: dict[str, Any], *, supported_by_key: bool) -> dict[str, Any]:
+    capable, reason = text_to_video_capability(model)
+    pricing = model.get("pricing_skus")
+    probe = None
+    if capable:
+        probe = {
+            "duration": choose_duration(model),
+            "resolution": cheapest_resolution(model),
+            "aspect_ratio": choose_aspect_ratio(model),
+            "generate_audio": False if audio_parameter_supported(model) else None,
+        }
+    return {
+        "id": model["id"],
+        "name": model.get("name"),
+        "supported_by_key": supported_by_key,
+        "text_to_video": capable,
+        "skip_reason": None if capable else reason,
+        "inputs": input_modalities(model),
+        "durations": positive_durations(model),
+        "resolutions": supported_resolutions(model),
+        "aspect_ratios": supported_aspect_ratios(model),
+        "generate_audio": model.get("generate_audio"),
+        "cheapest_probe": probe,
+        "pricing_skus": pricing if isinstance(pricing, dict) else {},
+    }
+
+
+def _join_values(values: list[Any], limit: int = 36) -> str:
+    if not values:
+        return "-"
+    text = ", ".join(str(value) for value in values)
+    if len(text) <= limit:
+        return text
+    return text[: limit - 3] + "..."
+
+
+def _supported_video_markdown(report: dict[str, Any]) -> str:
+    models = report["models"]
+    lines = [
+        "# OpenRouter video models",
+        "",
+        f"Fetched: {report['fetched_at']}",
+        f"Public models: {report['public_count']}",
+        f"Supported by this key: {report['account_supported_count']}",
+        f"Text-to-video: {report['text_to_video_count']}",
+        f"Text-to-video this key can call: {report['account_text_to_video_count']}",
+        "",
+        "| Supported by key | Text-to-video | Model | Name | Durations | Resolutions |",
+        "| --- | --- | --- | --- | --- | --- |",
+    ]
+    for row in models:
+        lines.append(
+            f"| {'yes' if row['supported_by_key'] else 'no'} | "
+            f"{'yes' if row['text_to_video'] else 'no'} | "
+            f"`{row['id']}` | {row.get('name') or ''} | "
+            f"{_join_values(row['durations'], 80)} | {_join_values(row['resolutions'], 40)} |"
+        )
+    lines.append("")
+    if report["public_count"] and not report["account_supported_count"]:
+        lines.extend(
+            [
+                "This key cannot call any video model. Video generation does not support Zero Data Retention.",
+                "Check https://openrouter.ai/settings/privacy.",
+                "",
+            ]
+        )
+    return "\n".join(lines)
+
+
+def _print_supported_video_models(report: dict[str, Any]) -> None:
+    print(
+        f"Supported by this key: {report['account_supported_count']} of {report['public_count']}"
+    )
+    print(f"Text-to-video this key can call: {report['account_text_to_video_count']}")
+    header = f"{'model':<44} {'key':<3} {'t2v':<3} {'durations':<20} resolutions"
+    print(header)
+    print("-" * len(header))
+    for row in report["models"]:
+        print(
+            f"{row['id']:<44} "
+            f"{'yes' if row['supported_by_key'] else 'no':<3} "
+            f"{'yes' if row['text_to_video'] else 'no':<3} "
+            f"{_join_values(row['durations'], 20):<20} "
+            f"{_join_values(row['resolutions'], 24)}"
+        )
+
+
+def output_supported_video_models(
+    public_models: list[dict[str, Any]],
+    account_models: list[dict[str, Any]],
+    output_dir: Path,
+    *,
+    key: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Write every video model and whether this key can call it.
+
+    Catalog calls are free. ``supported_by_key`` is true only for models returned
+    by the authenticated ``GET /api/v1/videos/models`` request.
+    """
+    account_ids = {model["id"] for model in account_models}
+    public_ids = {model["id"] for model in public_models}
+    models = [
+        supported_video_model(model, supported_by_key=model["id"] in account_ids)
+        for model in public_models
+    ]
+    models.extend(
+        supported_video_model(model, supported_by_key=True)
+        for model in account_models
+        if model["id"] not in public_ids
+    )
+    report = {
+        "fetched_at": utc_now().isoformat(),
+        "source": "GET /api/v1/videos/models",
+        "key_label": None if key is None else key.get("label"),
+        "public_count": len(public_models),
+        "account_supported_count": sum(1 for row in models if row["supported_by_key"]),
+        "text_to_video_count": sum(1 for row in models if row["text_to_video"]),
+        "account_text_to_video_count": sum(
+            1 for row in models if row["text_to_video"] and row["supported_by_key"]
+        ),
+        "models": models,
+    }
+    output_dir.mkdir(parents=True, exist_ok=True)
+    json_path = output_dir / "video-models.json"
+    markdown_path = output_dir / "video-models.md"
+    write_report(json_path, report)
+    markdown_path.write_text(_supported_video_markdown(report), encoding="utf-8")
+    _print_supported_video_models(report)
+    print(f"Video models JSON: {json_path}")
+    print(f"Video models Markdown: {markdown_path}")
+    return report
+
+
 def should_abort(row: dict[str, Any]) -> bool:
     if row.get("classification") == "unauthorized":
         return True
@@ -946,6 +1090,12 @@ def main(argv: list[str] | None = None) -> int:
                         print(f"  {abort_reason}")
         else:
             print_listing_details(rows, account_by_id)
+            output_supported_video_models(
+                public_catalog,
+                account_catalog,
+                output_dir,
+                key=key,
+            )
     except KeyboardInterrupt:
         interrupted = True
         print("\nInterrupted. An in-flight video job may still be billed.", file=sys.stderr)

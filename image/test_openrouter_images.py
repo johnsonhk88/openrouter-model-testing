@@ -480,6 +480,136 @@ def write_report(path: Path, report: dict[str, Any]) -> None:
     path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 
 
+def image_parameter_values(model: dict[str, Any], name: str) -> list[str]:
+    params = model.get("supported_parameters")
+    if not isinstance(params, dict):
+        return []
+    return enum_values(params.get(name))
+
+
+def supported_image_model(model: dict[str, Any], *, supported_by_key: bool) -> dict[str, Any]:
+    edit_only = is_edit_only(model)
+    payload = build_payload(model, "")
+    payload.pop("prompt", None)
+    pricing = model.get("pricing_skus")
+    if not isinstance(pricing, dict):
+        pricing = model.get("pricing") if isinstance(model.get("pricing"), dict) else {}
+    return {
+        "id": model["id"],
+        "name": model.get("name"),
+        "supported_by_key": supported_by_key,
+        "text_to_image": not edit_only,
+        "skip_reason": "edit-only model requires a reference image" if edit_only else None,
+        "resolutions": image_parameter_values(model, "resolution"),
+        "aspect_ratios": image_parameter_values(model, "aspect_ratio"),
+        "cheapest_probe": None if edit_only else payload,
+        "pricing": pricing,
+    }
+
+
+def _join_values(values: list[Any], limit: int = 36) -> str:
+    if not values:
+        return "-"
+    text = ", ".join(str(value) for value in values)
+    if len(text) <= limit:
+        return text
+    return text[: limit - 3] + "..."
+
+
+def _supported_image_markdown(report: dict[str, Any]) -> str:
+    lines = [
+        "# OpenRouter image models",
+        "",
+        f"Fetched: {report['fetched_at']}",
+        f"Public models: {report['public_count']}",
+        f"Supported by this key: {report['account_supported_count']}",
+        f"Text-to-image: {report['text_to_image_count']}",
+        f"Text-to-image this key can call: {report['account_text_to_image_count']}",
+        "",
+        "| Supported by key | Text-to-image | Model | Name | Resolutions | Aspect ratios |",
+        "| --- | --- | --- | --- | --- | --- |",
+    ]
+    for row in report["models"]:
+        lines.append(
+            f"| {'yes' if row['supported_by_key'] else 'no'} | "
+            f"{'yes' if row['text_to_image'] else 'no'} | "
+            f"`{row['id']}` | {row.get('name') or ''} | "
+            f"{_join_values(row['resolutions'], 40)} | {_join_values(row['aspect_ratios'], 40)} |"
+        )
+    lines.append("")
+    if report["public_count"] and not report["account_supported_count"]:
+        lines.extend(
+            [
+                "This key cannot call any image model. Check privacy and provider settings.",
+                "",
+            ]
+        )
+    return "\n".join(lines)
+
+
+def _print_supported_image_models(report: dict[str, Any]) -> None:
+    print(
+        f"Supported by this key: {report['account_supported_count']} of {report['public_count']}"
+    )
+    print(f"Text-to-image this key can call: {report['account_text_to_image_count']}")
+    header = f"{'model':<48} {'key':<3} {'t2i':<3} resolutions"
+    print(header)
+    print("-" * len(header))
+    for row in report["models"]:
+        print(
+            f"{row['id']:<48} "
+            f"{'yes' if row['supported_by_key'] else 'no':<3} "
+            f"{'yes' if row['text_to_image'] else 'no':<3} "
+            f"{_join_values(row['resolutions'], 32)}"
+        )
+
+
+def output_supported_image_models(
+    public_models: list[dict[str, Any]],
+    account_models: list[dict[str, Any]],
+    output_dir: Path,
+    *,
+    key: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Write every image model and whether this key can call it.
+
+    Catalog calls are free. ``supported_by_key`` is true only for models returned
+    by the authenticated ``GET /api/v1/images/models`` request.
+    """
+    account_ids = {model["id"] for model in account_models}
+    public_ids = {model["id"] for model in public_models}
+    models = [
+        supported_image_model(model, supported_by_key=model["id"] in account_ids)
+        for model in public_models
+    ]
+    models.extend(
+        supported_image_model(model, supported_by_key=True)
+        for model in account_models
+        if model["id"] not in public_ids
+    )
+    report = {
+        "fetched_at": utc_now().isoformat(),
+        "source": "GET /api/v1/images/models",
+        "key_label": None if key is None else key.get("label"),
+        "public_count": len(public_models),
+        "account_supported_count": sum(1 for row in models if row["supported_by_key"]),
+        "text_to_image_count": sum(1 for row in models if row["text_to_image"]),
+        "account_text_to_image_count": sum(
+            1 for row in models if row["text_to_image"] and row["supported_by_key"]
+        ),
+        "models": models,
+    }
+    output_dir.mkdir(parents=True, exist_ok=True)
+    json_path = output_dir / "image-models.json"
+    markdown_path = output_dir / "image-models.md"
+    write_report(json_path, report)
+    markdown_path.write_text(_supported_image_markdown(report), encoding="utf-8")
+    _print_supported_image_models(report)
+    print(f"Image models JSON: {json_path}")
+    print(f"Image models Markdown: {markdown_path}")
+    return report
+
+
 def missing_row(model_id: str) -> dict[str, Any]:
     return {
         "model": model_id,
@@ -758,6 +888,14 @@ def main(argv: list[str] | None = None) -> int:
         print("\nInterrupted. An in-flight generation may still be billed.", file=sys.stderr)
     finally:
         persist()
+
+    if args.list_only:
+        output_supported_image_models(
+            public_catalog,
+            account_catalog,
+            output_dir,
+            key=key,
+        )
 
     print()
     print_table(rows)
